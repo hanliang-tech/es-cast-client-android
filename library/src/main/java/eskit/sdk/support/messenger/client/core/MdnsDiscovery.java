@@ -9,6 +9,7 @@ import android.util.Log;
 import java.util.LinkedList;
 import java.util.Map;
 
+import eskit.sdk.support.messenger.client.EsMessenger;
 import eskit.sdk.support.messenger.client.bean.EsDevice;
 
 public class MdnsDiscovery {
@@ -23,11 +24,13 @@ public class MdnsDiscovery {
 
     private final LinkedList<NsdServiceInfo> mResolveQueue = new LinkedList<>();
     private volatile boolean mResolving;
+    private Context mContext;
 
     public void start(Context context, DeviceDiscoveryCallback callback) {
         if (mRunning) return;
         mCallback = callback;
-        mNsdManager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
+        mContext = context.getApplicationContext();
+        mNsdManager = (NsdManager) mContext.getSystemService(Context.NSD_SERVICE);
         if (mNsdManager == null) {
             Log.w(TAG, "mDNS: NsdManager not available");
             return;
@@ -131,12 +134,25 @@ public class MdnsDiscovery {
                     if (cb != null) {
                         cb.onDeviceDiscovered(device);
                     }
+                    notifyDeviceFind(device);
                 } catch (Exception e) {
                     Log.w(TAG, "mDNS: convert device error: " + e);
                 }
                 drainResolveQueue();
             }
         });
+    }
+
+    /**
+     * 告知mdns注册的服务，发现了注册的服务
+     *
+     * @param device 服务设备
+     */
+    private void notifyDeviceFind(EsDevice device) {
+        if (mContext == null) return;
+        EsCommand cmd = EsCommand.makeCustomCommand("_START_TARGET_SERVICE_")
+                .put("pkg", mContext.getPackageName());
+        EsMessenger.get().sendCommand(mContext, device, cmd);
     }
 
     private EsDevice toEsDevice(NsdServiceInfo serviceInfo) {
@@ -156,6 +172,16 @@ public class MdnsDiscovery {
                 byte[] pkgBytes = attributes.get("pkg");
                 if (pkgBytes != null) {
                     device.setFrom(new String(pkgBytes));
+                }
+//                byte[] channelBytes = attributes.get("channel");
+//                if (channelBytes != null) {
+//                }
+                byte[] versionBytes = attributes.get("version");
+                if (versionBytes != null) {
+                    try {
+                        device.setVersion(Integer.parseInt(new String(versionBytes).trim()));
+                    } catch (NumberFormatException ignored) {
+                    }
                 }
             }
         }
