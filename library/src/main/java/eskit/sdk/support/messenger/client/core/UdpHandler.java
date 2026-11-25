@@ -13,6 +13,7 @@ import java.net.DatagramPacket;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
+import java.util.List;
 import java.util.HashSet;
 
 import eskit.sdk.support.messenger.client.BuildConfig;
@@ -40,7 +41,7 @@ public class UdpHandler extends BaseHandlerThread implements UdpCallback {
     private static final int SEARCH_HOST_END = 254;
     private static final int SEARCH_BROADCAST_SUFFIX = 255;
     private static final int SEARCH_BATCH_SIZE = 24;
-    private static final int SEARCH_BATCH_SLEEP_MS = 2;
+    private static final int SEARCH_BATCH_SLEEP_MS = 20;
     private static final int SEARCH_ROUND_SLEEP_MS = 280;
 
     private UdpImpl mUdp;
@@ -68,9 +69,9 @@ public class UdpHandler extends BaseHandlerThread implements UdpCallback {
             }
             try {
                 boolean searchLocalhostOnly = Configs.localhost;
-                String ipPrefix = mUdp.getLocalIpPrefix();
+                mUdp.refreshRoute();
                 String localIp = mUdp.getLocalIp();
-                if (!searchLocalhostOnly && TextUtils.isEmpty(ipPrefix)) {
+                if (!searchLocalhostOnly && TextUtils.isEmpty(localIp)) {
                     Log.w(TAG, "search skip, local ip prefix empty");
                     return;
                 }
@@ -82,9 +83,7 @@ public class UdpHandler extends BaseHandlerThread implements UdpCallback {
                 int[] ports = getSearchPorts();
                 Log.d(TAG, "search start");
 
-                roundSend(() -> {
-                    sendDataToSubnet(bytes, ipPrefix, localIp, ports, searchLocalhostOnly);
-                });
+                roundSend(() -> sendDataToSubnet(bytes, localIp, ports, searchLocalhostOnly));
 
                 Log.d(TAG, "search end");
             } catch (Exception e) {
@@ -124,8 +123,9 @@ public class UdpHandler extends BaseHandlerThread implements UdpCallback {
         return result;
     }
 
-    private void sendDataToSubnet(byte[] data, String ipPrefix, String localIp, int[] ports, boolean searchLocalhostOnly) {
+    private void sendDataToSubnet(byte[] data, String localIp, int[] ports, boolean searchLocalhostOnly) {
         int count = 0;
+        List<String> targets = searchLocalhostOnly ? null : mUdp.getSearchTargets();
         for (int port : ports) {
             if (searchLocalhostOnly) {
                 sendData(data, LOCALHOST_IP, port);
@@ -136,11 +136,9 @@ public class UdpHandler extends BaseHandlerThread implements UdpCallback {
                 continue;
             }
 
-            // 先发一次广播包，兼容只响应广播的设备实现
-            sendData(data, ipPrefix + SEARCH_BROADCAST_SUFFIX, port);
-            for (int i = SEARCH_HOST_START; i <= SEARCH_HOST_END; i++) {
-                String ip = ipPrefix + i;
-                if (TextUtils.equals(localIp, ip)) continue;
+            if (targets == null || targets.isEmpty()) continue;
+            Log.d(TAG, "search from " + localIp + " to " + targets.get(0) + ":" + port);
+            for (String ip : targets) {
                 sendData(data, ip, port);
                 count++;
                 if (count % SEARCH_BATCH_SIZE == 0) {

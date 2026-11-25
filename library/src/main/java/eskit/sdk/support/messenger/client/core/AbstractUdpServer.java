@@ -3,8 +3,10 @@ package eskit.sdk.support.messenger.client.core;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.net.Network;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.text.TextUtils;
 import android.util.Log;
 
 import java.io.IOException;
@@ -14,7 +16,9 @@ import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 
 import eskit.sdk.support.messenger.client.utils.NetUtils;
@@ -31,6 +35,10 @@ public abstract class AbstractUdpServer implements Runnable {
     private int mPortSearchStart;
     private String mIp;
     private String mIpPrefix;
+    private int mPrefixLength = 24;
+    private Context mContext;
+    private Network mRouteNetwork;
+    private Network mBoundNetwork;
     private WifiManager.MulticastLock mMulticastLock;
 
     private final CountDownLatch mServerStartLatch = new CountDownLatch(1);
@@ -47,9 +55,46 @@ public abstract class AbstractUdpServer implements Runnable {
     }
 
     public void start(Context context) {
+        mContext = context.getApplicationContext();
+        refreshRoute();
         onCreateUdpServer(new UdpServerConfig());
         acquireMulticastLock(context);
         new Thread(this).start();
+    }
+
+    public void refreshRoute() {
+        NetUtils.Route route = NetUtils.resolveWifiRoute(mContext);
+        if (route == null || TextUtils.isEmpty(route.ip) || !route.ip.contains(".")) {
+            mIp = "";
+            mIpPrefix = "";
+            mPrefixLength = 24;
+            bindToNetwork(null);
+            Log.w(TAG, "udp route empty");
+            return;
+        }
+        mIp = route.ip;
+        mPrefixLength = route.prefixLength;
+        int dot = mIp.lastIndexOf('.');
+        mIpPrefix = dot >= 0 ? mIp.substring(0, dot + 1) : "";
+        bindToNetwork(route.network);
+        Log.d(TAG, "udp route " + route.interfaceName + " " + mIp + "/" + mPrefixLength);
+    }
+
+    private void bindToNetwork(Network network) {
+        mRouteNetwork = network;
+        if (network == null) {
+            mBoundNetwork = null;
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1 || mChannel == null) return;
+        if (network.equals(mBoundNetwork)) return;
+        try {
+            network.bindSocket(mChannel.socket());
+            mBoundNetwork = network;
+            Log.d(TAG, "udp socket bound to " + mIp);
+        } catch (Exception e) {
+            Log.w(TAG, "udp bind network failed: " + e);
+        }
     }
 
     public void stop() {
@@ -100,10 +145,10 @@ public abstract class AbstractUdpServer implements Runnable {
         if (mChannel == null) return;
         ByteBuffer buffer = ByteBuffer.wrap(data);
         InetSocketAddress address = new InetSocketAddress(ip, port);
-        while (mChannel.send(buffer, address) == 0){
-            Log.d(TAG, "waiting buffer...");
-            Thread.sleep(10);
-        }
+        if (mChannel.send(buffer, address) > 0) return;
+        Thread.sleep(2);
+        if (mChannel.send(buffer, address) > 0) return;
+        Log.w(TAG, "udp send skipped, buffer full: " + ip + ":" + port);
     }
 
     public String getLocalIp() {
@@ -112,6 +157,51 @@ public abstract class AbstractUdpServer implements Runnable {
 
     public String getLocalIpPrefix() {
         return mIpPrefix;
+    }
+
+    public int getPrefixLength() {
+        return mPrefixLength;
+    }
+
+    public List<String> getSearchTargets() {
+        List<String> targets = new ArrayList<>();
+        int ip = ipv4ToInt(mIp);
+        if (ip == 0) return targets;
+        int prefix = mPrefixLength;
+        if (prefix < 24 || prefix > 30) prefix = 24;
+        int mask = prefix == 32 ? -1 : (int) (0xFFFFFFFFL << (32 - prefix));
+        int network = ip & mask;
+        int broadcast = network | ~mask;
+        targets.add(intToIpv4(broadcast));
+        for (int host = network + 1; host < broadcast; host++) {
+            if (host == ip) continue;
+            targets.add(intToIpv4(host));
+        }
+        return targets;
+    }
+
+    private static int ipv4ToInt(String ip) {
+        if (TextUtils.isEmpty(ip)) return 0;
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return 0;
+        int value = 0;
+        try {
+            for (String part : parts) {
+                int octet = Integer.parseInt(part);
+                if (octet < 0 || octet > 255) return 0;
+                value = (value << 8) | octet;
+            }
+        } catch (Exception e) {
+            return 0;
+        }
+        return value;
+    }
+
+    private static String intToIpv4(int value) {
+        return ((value >>> 24) & 0xFF) + "."
+                + ((value >>> 16) & 0xFF) + "."
+                + ((value >>> 8) & 0xFF) + "."
+                + (value & 0xFF);
     }
 
     public int getPort() {
@@ -146,6 +236,7 @@ public abstract class AbstractUdpServer implements Runnable {
                 mChannel.socket().bind(null);
             }
             mChannel.socket().setBroadcast(true);
+            bindToNetwork(mRouteNetwork);
             mChannel.configureBlocking(false);
 
             int defaultSendBufferSize = mChannel.socket().getSendBufferSize();
