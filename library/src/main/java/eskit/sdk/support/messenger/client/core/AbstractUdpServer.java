@@ -3,7 +3,11 @@ package eskit.sdk.support.messenger.client.core;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.text.TextUtils;
@@ -11,6 +15,7 @@ import android.util.Log;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
+import java.net.Inet4Address;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
@@ -22,6 +27,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 
 import eskit.sdk.support.messenger.client.utils.NetUtils;
+import eskit.sdk.support.messenger.client.Configs;
 
 public abstract class AbstractUdpServer implements Runnable {
 
@@ -40,21 +46,33 @@ public abstract class AbstractUdpServer implements Runnable {
     private Network mRouteNetwork;
     private Network mBoundNetwork;
     private WifiManager.MulticastLock mMulticastLock;
+    private ConnectivityManager mConnectivity;
 
     private final CountDownLatch mServerStartLatch = new CountDownLatch(1);
 
-    public AbstractUdpServer() {
-        try {
-            mIp = NetUtils.getIp();
-            if (mIp != null && mIp.contains(".")) {
-                mIpPrefix = mIp.substring(0, mIp.lastIndexOf(".") + 1);
+    private String bindLocalAddress(DatagramChannel channel) throws IOException {
+        if (!Configs.localhost && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && mConnectivity != null) {
+            for (Network network : mConnectivity.getAllNetworks()) {
+                NetworkCapabilities capabilities = mConnectivity.getNetworkCapabilities(network);
+                if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                LinkProperties properties = mConnectivity.getLinkProperties(network);
+                if (properties == null) continue;
+                for (LinkAddress address : properties.getLinkAddresses()) {
+                    if (!(address.getAddress() instanceof Inet4Address)) continue;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                        network.bindSocket(channel.socket());
+                    }
+                    channel.socket().bind(new InetSocketAddress(address.getAddress(), 0));
+                    return address.getAddress().getHostAddress();
+                }
             }
-        } catch (Exception e) {
-            e.printStackTrace();
         }
+        channel.socket().bind(null);
+        return NetUtils.getIp();
     }
 
     public void start(Context context) {
+        mConnectivity = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         mContext = context.getApplicationContext();
         refreshRoute();
         onCreateUdpServer(new UdpServerConfig());
@@ -230,10 +248,9 @@ public abstract class AbstractUdpServer implements Runnable {
         try {
             mChannel = DatagramChannel.open();
 //            mChannel.socket().setReuseAddress(true);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                mChannel.bind(null);
-            } else {
-                mChannel.socket().bind(null);
+            mIp = bindLocalAddress(mChannel);
+            if (mIp != null && mIp.contains(".")) {
+                mIpPrefix = mIp.substring(0, mIp.lastIndexOf('.') + 1);
             }
             mChannel.socket().setBroadcast(true);
             bindToNetwork(mRouteNetwork);
@@ -295,6 +312,8 @@ public abstract class AbstractUdpServer implements Runnable {
             }
         } catch (Exception e) {
             Log.w(TAG, "exit: " + e);
+        } finally {
+            mServerStartLatch.countDown();
         }
     }
 
